@@ -1,0 +1,1524 @@
+#include <ESP8266WiFi.h>
+#include <espnow.h>
+#include <ESP8266WebServer.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_BMP280.h>
+#include <RTClib.h>
+
+extern "C" {
+  #include <user_interface.h>
+}
+
+#ifdef DEFAULT
+  #undef DEFAULT
+#endif
+#include <FluxGarage_RoboEyes.h>
+
+// ---------------- PIN MAP ----------------
+#define SDA_PIN         4    // D2
+#define SCL_PIN         5    // D1
+#define TOUCH_PIN       14   // D5
+#define SPEAKER_PIN     16   // D0
+#define BTN_MENU        0    // D3
+#define BTN_UP          12   // D6
+#define BTN_DOWN        13   // D7
+#define BTN_BUDDY       2    // D4
+
+// ---------------- DISPLAY ----------------
+#define SCREEN_WIDTH    128
+#define SCREEN_HEIGHT    64
+#define OLED_ADDR      0x3C
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+RoboEyes<Adafruit_SSD1306> roboEyes(display);
+Adafruit_BMP280 bmp;
+RTC_DS3231 rtc;
+ESP8266WebServer server(80);
+
+// ---------------- SETTINGS ----------------
+const String BUDDY_NAME = "Hello Peter";
+const char* AP_NAME = "Buddy-Setup";
+const char* AP_PASS = "";
+
+const unsigned long WIFI_DELAY_MS      = 12000UL;
+const unsigned long DEFAULT_EYES_MS    = 15000UL;
+const unsigned long INFO_SCREEN_MS     = 5000UL;
+const unsigned long ALARM_RING_MS      = 30000UL;
+
+// ---------------- STATES ----------------
+enum ScreenState {
+  SCREEN_EYES,
+  SCREEN_GREETING,
+  SCREEN_TIME,
+  SCREEN_DATE,
+  SCREEN_DAY,
+  SCREEN_SKY,
+  SCREEN_TEMP,
+  SCREEN_PRESSURE,
+  SCREEN_CAR,
+  SCREEN_MENU,
+  SCREEN_BUDDY_REQUEST,
+  SCREEN_BUDDY_STATUS,
+  SCREEN_ALARM_RING
+};
+
+ScreenState currentScreen = SCREEN_EYES;
+
+// ---------------- FLAGS ----------------
+bool oledOK = false;
+bool bmpOK = false;
+bool rtcOK = false;
+bool wifiActive = false;
+bool inMenu = false;
+bool autoCycleEnabled = true;
+
+// ---------------- TIMERS ----------------
+unsigned long bootTime = 0;
+unsigned long screenStartTime = 0;
+unsigned long eyesStartTime = 0;
+unsigned long lastTouchTime = 0;
+unsigned long lastButtonTime = 0;
+unsigned long lastSensorRead = 0;
+unsigned long lastScreenRefresh = 0;
+unsigned long lastWebHandle = 0;
+unsigned long buddyStatusStart = 0;
+unsigned long lastAlarmBeep = 0;
+unsigned long alarmRingStart = 0;
+
+// ---------------- TOUCH EDGE ----------------
+bool lastTouchState = LOW;
+
+// ---------------- SENSOR CACHE ----------------
+float cachedTemp = 0.0;
+float cachedPressure = 0.0;
+
+// ---------------- EMOTION CONTROL ----------------
+int emotionIndex = 0;
+const int totalEmotions = 4;
+
+// ---------------- SETTINGS MENU ----------------
+// 0..5 = date/time, 6..8 = alarm
+int settingsField = 0;
+const int totalSettingsFields = 9;
+
+int setYear = 2026;
+int setMonth = 1;
+int setDay = 1;
+int setHour = 0;
+int setMinute = 0;
+int setSecond = 0;
+
+bool alarmEnabled = false;
+int alarmHour = 7;
+int alarmMinute = 0;
+int alarmLastStamp = -1;
+
+// ---------------- DAY NAMES ----------------
+const char* dayNames[7] = {
+  "Sunday", "Monday", "Tuesday", "Wednesday",
+  "Thursday", "Friday", "Saturday"
+};
+
+const char* fieldNames[9] = {
+  "YEAR", "MONTH", "DAY", "HOUR", "MIN", "SEC",
+  "ALARM ON", "ALARM HR", "ALARM MIN"
+};
+
+// ---------------- ESPNOW ----------------
+uint8_t broadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+enum BuddyMsgType {
+  MSG_HELLO = 1,
+  MSG_REQUEST = 2,
+  MSG_ACCEPT = 3,
+  MSG_REJECT = 4
+};
+
+struct BuddyMessage {
+  uint8_t type;
+  uint8_t senderMac[6];
+  char name[16];
+};
+
+bool espNowReady = false;
+bool pendingBuddyRequest = false;
+bool outgoingBuddyPending = false;
+bool buddyChoiceYes = true;
+uint8_t lastRequesterMac[6] = {0};
+String buddyStatusText = "";
+
+// ---------------- HELPERS ----------------
+void safeBeep(int freq, int dur) {
+  tone(SPEAKER_PIN, freq, dur);
+}
+
+bool pressed(uint8_t pin) {
+  return digitalRead(pin) == LOW;
+}
+
+String twoDigits(int v) {
+  if (v < 10) return "0" + String(v);
+  return String(v);
+}
+
+int daysInMonth(int year, int month) {
+  if (month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12) return 31;
+  if (month == 4 || month == 6 || month == 9 || month == 11) return 30;
+  bool leap = ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0));
+  return leap ? 29 : 28;
+}
+
+int getDayOfYear(const DateTime& dt) {
+  int total = dt.day();
+  for (int m = 1; m < dt.month(); m++) {
+    total += daysInMonth(dt.year(), m);
+  }
+  return total;
+}
+
+void clampSettingsDate() {
+  if (setMonth < 1) setMonth = 1;
+  if (setMonth > 12) setMonth = 12;
+
+  int maxDay = daysInMonth(setYear, setMonth);
+  if (setDay < 1) setDay = 1;
+  if (setDay > maxDay) setDay = maxDay;
+
+  if (setHour < 0) setHour = 0;
+  if (setHour > 23) setHour = 23;
+  if (setMinute < 0) setMinute = 0;
+  if (setMinute > 59) setMinute = 59;
+  if (setSecond < 0) setSecond = 0;
+  if (setSecond > 59) setSecond = 59;
+
+  if (alarmHour < 0) alarmHour = 23;
+  if (alarmHour > 23) alarmHour = 0;
+  if (alarmMinute < 0) alarmMinute = 59;
+  if (alarmMinute > 59) alarmMinute = 0;
+}
+
+String macToString(const uint8_t* mac) {
+  char buf[18];
+  snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  return String(buf);
+}
+
+String moodToString() {
+  if (emotionIndex == 0) return "DEFAULT";
+  if (emotionIndex == 1) return "HAPPY";
+  if (emotionIndex == 2) return "TIRED";
+  if (emotionIndex == 3) return "ANGRY";
+  return "UNKNOWN";
+}
+
+String alarmToString() {
+  return String(alarmEnabled ? "ON " : "OFF ") + twoDigits(alarmHour) + ":" + twoDigits(alarmMinute);
+}
+
+String screenToString(ScreenState s) {
+  switch (s) {
+    case SCREEN_EYES: return "EYES";
+    case SCREEN_TIME: return "TIME";
+    case SCREEN_DATE: return "DATE";
+    case SCREEN_DAY: return "DAY";
+    case SCREEN_SKY: return "SKY";
+    case SCREEN_TEMP: return "TEMP";
+    case SCREEN_PRESSURE: return "PRESSURE";
+    case SCREEN_CAR: return "CAR";
+    case SCREEN_MENU: return "MENU";
+    case SCREEN_BUDDY_REQUEST: return "BUDDY_REQUEST";
+    case SCREEN_BUDDY_STATUS: return "BUDDY_STATUS";
+    case SCREEN_ALARM_RING: return "ALARM_RING";
+    default: return "UNKNOWN";
+  }
+}
+
+void drawTitle(const String &title) {
+  display.drawLine(0, 12, 127, 12, WHITE);
+  display.setTextColor(WHITE);
+  display.setTextSize(1);
+
+  int16_t x1, y1;
+  uint16_t w, h;
+  display.getTextBounds(title, 0, 0, &x1, &y1, &w, &h);
+
+  int x = (128 - w) / 2;
+  if (x < 0) x = 0;
+  display.setCursor(x, 2);
+  display.print(title);
+}
+
+void showCentered(const String &txt, int y, int size) {
+  display.setTextSize(size);
+  display.setTextColor(WHITE);
+
+  int16_t x1, y1;
+  uint16_t w, h;
+  display.getTextBounds(txt, 0, y, &x1, &y1, &w, &h);
+
+  int x = (SCREEN_WIDTH - w) / 2;
+  if (x < 0) x = 0;
+
+  display.setCursor(x, y);
+  display.print(txt);
+}
+
+void showBootScreen(String line1, String line2 = "") {
+  if (!oledOK) return;
+  display.clearDisplay();
+  display.setTextColor(WHITE);
+  showCentered(line1, 14, 2);
+  if (line2.length() > 0) showCentered(line2, 46, 1);
+  display.display();
+}
+
+void readSensorsIfNeeded() {
+  if (millis() - lastSensorRead >= 1000) {
+    lastSensorRead = millis();
+
+    if (bmpOK) {
+      cachedTemp = bmp.readTemperature();
+      cachedPressure = bmp.readPressure() / 100.0;
+    }
+  }
+}
+
+void applyMoodByIndex(int idx) {
+  if (idx == 0) {
+    roboEyes.setCuriosity(ON);       // Enable the cute side-glance effect ONLY for default
+    roboEyes.setMood(DEFAULT);       // Regular eye style
+  } else {
+    roboEyes.setCuriosity(OFF);      // Turn curiosity OFF so other emotions stay pure
+    
+    if (idx == 1) {
+      roboEyes.setMood(HAPPY);       // Curved happy look
+      roboEyes.anim_laugh();         // Extra laughing motion behavior
+    } else if (idx == 2) {
+      roboEyes.setMood(TIRED);       // Half-closed sleepy style
+    } else if (idx == 3) {
+      roboEyes.setMood(ANGRY);       // Angled aggressive style
+    }
+  }
+}
+
+void startDefaultEyesMode() {
+  currentScreen = SCREEN_EYES;
+  emotionIndex = 0;
+  autoCycleEnabled = true;
+  
+  // Changed this line to call the updated function:
+  applyMoodByIndex(emotionIndex);    // Safely restores DEFAULT mood and turns curiosity ON
+  
+  eyesStartTime = millis();
+  screenStartTime = millis();
+}
+
+void goToInfoScreens() {
+  currentScreen = SCREEN_GREETING; // Starts the loop here
+  screenStartTime = millis();
+}
+
+void goForwardScreen() {
+  autoCycleEnabled = false;
+
+  if (currentScreen == SCREEN_EYES) currentScreen = SCREEN_TIME;
+  else if (currentScreen == SCREEN_TIME) currentScreen = SCREEN_DATE;
+  else if (currentScreen == SCREEN_DATE) currentScreen = SCREEN_DAY;
+  else if (currentScreen == SCREEN_DAY) currentScreen = SCREEN_SKY;
+  else if (currentScreen == SCREEN_SKY) currentScreen = SCREEN_TEMP;
+  else if (currentScreen == SCREEN_TEMP) currentScreen = SCREEN_PRESSURE;
+  else if (currentScreen == SCREEN_PRESSURE) currentScreen = SCREEN_CAR;
+  else if (currentScreen == SCREEN_CAR) currentScreen = SCREEN_EYES;
+
+  screenStartTime = millis();
+  if (currentScreen == SCREEN_EYES && emotionIndex == 0) eyesStartTime = millis();
+}
+
+void goBackwardScreen() {
+  autoCycleEnabled = false;
+
+  if (currentScreen == SCREEN_EYES) currentScreen = SCREEN_CAR;
+  else if (currentScreen == SCREEN_TIME) currentScreen = SCREEN_EYES;
+  else if (currentScreen == SCREEN_DATE) currentScreen = SCREEN_TIME;
+  else if (currentScreen == SCREEN_DAY) currentScreen = SCREEN_DATE;
+  else if (currentScreen == SCREEN_SKY) currentScreen = SCREEN_DAY;
+  else if (currentScreen == SCREEN_TEMP) currentScreen = SCREEN_SKY;
+  else if (currentScreen == SCREEN_PRESSURE) currentScreen = SCREEN_TEMP;
+  else if (currentScreen == SCREEN_CAR) currentScreen = SCREEN_PRESSURE;
+
+  screenStartTime = millis();
+  if (currentScreen == SCREEN_EYES && emotionIndex == 0) eyesStartTime = millis();
+}
+
+void gotoNextInfoScreen() {
+  if (currentScreen == SCREEN_GREETING) currentScreen = SCREEN_TIME;
+  else if (currentScreen == SCREEN_TIME) currentScreen = SCREEN_DATE;
+  else if (currentScreen == SCREEN_DATE) currentScreen = SCREEN_DAY;
+  else if (currentScreen == SCREEN_DAY) currentScreen = SCREEN_SKY;
+  else if (currentScreen == SCREEN_SKY) currentScreen = SCREEN_TEMP;
+  else if (currentScreen == SCREEN_TEMP) currentScreen = SCREEN_PRESSURE;
+  else if (currentScreen == SCREEN_PRESSURE) currentScreen = SCREEN_CAR;
+  else if (currentScreen == SCREEN_CAR) startDefaultEyesMode();
+
+  screenStartTime = millis();
+}
+
+// ---------------- ALARM ----------------
+void triggerAlarmNow() {
+  currentScreen = SCREEN_ALARM_RING;
+  autoCycleEnabled = false;
+  alarmRingStart = millis();
+  lastAlarmBeep = 0;
+}
+
+void stopAlarmRing() {
+  noTone(SPEAKER_PIN);
+  startDefaultEyesMode();
+}
+
+void handleAlarmTriggerCheck() {
+  if (!rtcOK || !alarmEnabled) return;
+  if (currentScreen == SCREEN_ALARM_RING) return;
+
+  DateTime now = rtc.now();
+  int todayStamp = now.year() * 1000 + getDayOfYear(now);
+
+  if (now.hour() == alarmHour && now.minute() == alarmMinute) {
+    if (alarmLastStamp != todayStamp) {
+      alarmLastStamp = todayStamp;
+      triggerAlarmNow();
+    }
+  }
+}
+
+void handleAlarmRing() {
+  if (currentScreen != SCREEN_ALARM_RING) return;
+
+  if (millis() - lastAlarmBeep > 450) {
+    lastAlarmBeep = millis();
+    static bool high = false;
+    high = !high;
+    if (high) safeBeep(2400, 220);
+    else safeBeep(1800, 220);
+  }
+
+  if (millis() - alarmRingStart > ALARM_RING_MS) {
+    stopAlarmRing();
+  }
+}
+
+void showAlarmRingScreen() {
+  if (millis() - lastScreenRefresh < 120) return;
+  lastScreenRefresh = millis();
+
+  display.clearDisplay();
+  drawTitle("ALARM");
+  showCentered("WAKE UP", 20, 2);
+  showCentered(twoDigits(alarmHour) + ":" + twoDigits(alarmMinute), 44, 2);
+  display.display();
+}
+
+// ---------------- SCREEN DRAWING ----------------
+void showGreetingScreen() {
+  if (!rtcOK || millis() - lastScreenRefresh < 300) return;
+  lastScreenRefresh = millis();
+
+  DateTime now = rtc.now();
+  int hr = now.hour(); // ALWAYS evaluate greetings using the raw 24-hour format (0-23)
+
+  String greetWord = "";
+  if (hr >= 5 && hr < 12)       greetWord = "Good Morning,";
+  else if (hr >= 12 && hr < 17) greetWord = "Good Afternoon,";
+  else if (hr >= 17 && hr < 22) greetWord = "Good Evening,";
+  else                          greetWord = "Good Night,";
+
+  display.clearDisplay();
+  drawTitle("HELLO");
+  
+  // Displays the time greeting phrase on top and appends your name perfectly at the end
+  showCentered(greetWord, 22, 1);
+  showCentered("Peter!", 40, 2); 
+  
+  display.display();
+}
+
+void showTimeScreen() {
+  if (!rtcOK || millis() - lastScreenRefresh < 200) return;
+  lastScreenRefresh = millis();
+
+  DateTime now = rtc.now();
+
+  // 12-Hour Display Conversion (Visual local variables only)
+  int hour12 = now.hour();
+  String ampm = (hour12 >= 12) ? " PM" : " AM";
+  hour12 = hour12 % 12;
+  if (hour12 == 0) hour12 = 12; 
+
+  display.clearDisplay();
+  drawTitle("TIME");
+  showCentered(twoDigits(hour12) + ":" + twoDigits(now.minute()) + ampm, 22, 2);
+  showCentered("SEC " + twoDigits(now.second()), 50, 1);
+  display.display();
+}
+
+void showDateScreen() {
+  if (!rtcOK || millis() - lastScreenRefresh < 300) return;
+  lastScreenRefresh = millis();
+
+  DateTime now = rtc.now();
+
+  display.clearDisplay();
+  drawTitle("DATE");
+  showCentered(twoDigits(now.day()) + "/" + twoDigits(now.month()), 20, 2);
+  showCentered(String(now.year()), 44, 2);
+  display.display();
+}
+
+void showDayScreen() {
+  if (!rtcOK || millis() - lastScreenRefresh < 300) return;
+  lastScreenRefresh = millis();
+
+  DateTime now = rtc.now();
+  String d = dayNames[now.dayOfTheWeek()];
+  if (d.length() > 8) d = d.substring(0, 3);
+
+  display.clearDisplay();
+  drawTitle("DAY");
+  showCentered(d, 26, 2);
+  display.display();
+}
+
+void drawSun() {
+  int cx = 64, cy = 33, r = 12;
+  display.fillCircle(cx, cy, r, WHITE);
+  for (int a = 0; a < 360; a += 45) {
+    float rad = a * 3.14159 / 180.0;
+    int x1 = cx + cos(rad) * 17;
+    int y1 = cy + sin(rad) * 17;
+    int x2 = cx + cos(rad) * 25;
+    int y2 = cy + sin(rad) * 25;
+    display.drawLine(x1, y1, x2, y2, WHITE);
+  }
+}
+
+void drawMoon() {
+  int cx = 64, cy = 33, r = 14;
+  display.fillCircle(cx, cy, r, WHITE);
+  display.fillCircle(cx + 6, cy - 2, r, BLACK);
+  display.drawPixel(42, 22, WHITE);
+  display.drawPixel(90, 18, WHITE);
+  display.drawPixel(84, 44, WHITE);
+  display.drawPixel(98, 30, WHITE);
+  display.drawPixel(32, 38, WHITE);
+}
+
+void showSkyScreen() {
+  if (!rtcOK || millis() - lastScreenRefresh < 300) return;
+  lastScreenRefresh = millis();
+
+  DateTime now = rtc.now();
+  int hr = now.hour();
+
+  display.clearDisplay();
+  drawTitle("SKY VIEW");
+  if (hr >= 6 && hr < 18) drawSun();
+  else drawMoon();
+  display.display();
+}
+
+void showTempScreen() {
+  if (millis() - lastScreenRefresh < 300) return;
+  lastScreenRefresh = millis();
+
+  display.clearDisplay();
+  drawTitle("TEMPERATURE");
+  if (bmpOK) showCentered(String(cachedTemp, 1) + " C", 26, 2);
+  else showCentered("BMP ERROR", 28, 1);
+  display.display();
+}
+
+void showPressureScreen() {
+  if (millis() - lastScreenRefresh < 300) return;
+  lastScreenRefresh = millis();
+
+  display.clearDisplay();
+  drawTitle("PRESSURE");
+  if (bmpOK) {
+    showCentered(String((int)cachedPressure), 18, 2);
+    showCentered("hPa", 44, 2);
+  } else {
+    showCentered("BMP ERROR", 28, 1);
+  }
+  display.display();
+}
+
+void drawCarFrame(int x) {
+  display.clearDisplay();
+  display.drawLine(0, 52, 127, 52, WHITE);
+  for (int i = 0; i < 128; i += 16) display.drawLine(i, 58, i + 8, 58, WHITE);
+
+  display.fillRoundRect(x + 8, 36, 32, 10, 2, WHITE);
+  display.fillRoundRect(x + 14, 28, 18, 10, 2, WHITE);
+  display.fillRect(x + 17, 30, 5, 6, BLACK);
+  display.fillRect(x + 24, 30, 6, 6, BLACK);
+
+  display.fillCircle(x + 14, 48, 4, WHITE);
+  display.fillCircle(x + 34, 48, 4, WHITE);
+  display.fillCircle(x + 14, 48, 1, BLACK);
+  display.fillCircle(x + 34, 48, 1, BLACK);
+
+  display.drawLine(x - 6, 38, x - 1, 38, WHITE);
+  display.drawLine(x - 10, 42, x - 3, 42, WHITE);
+  display.display();
+}
+
+void runCarAnimationStep() {
+  static int carX = -48;
+  static unsigned long lastCarFrame = 0;
+
+  if (millis() - lastCarFrame < 55) return;
+  lastCarFrame = millis();
+
+  drawCarFrame(carX);
+  carX += 4;
+
+  if (carX > 128) {
+    carX = -48;
+    startDefaultEyesMode();
+  }
+}
+
+void showMenuScreen() {
+  if (millis() - lastScreenRefresh < 180) return;
+  lastScreenRefresh = millis();
+
+  display.clearDisplay();
+  drawTitle("SETTINGS");
+  display.setTextSize(1);
+
+  display.setCursor(0, 16);
+  display.print("Field: ");
+  display.println(fieldNames[settingsField]);
+
+  if (settingsField <= 5) {
+    display.setCursor(0, 28);
+    display.print(setYear);
+    display.print("-");
+    display.print(twoDigits(setMonth));
+    display.print("-");
+    display.print(twoDigits(setDay));
+
+    display.setCursor(0, 40);
+    display.print(twoDigits(setHour));
+    display.print(":");
+    display.print(twoDigits(setMinute));
+    display.print(":");
+    display.print(twoDigits(setSecond));
+
+    display.setCursor(0, 54);
+    display.print("MENU next/save");
+  } else {
+    display.setCursor(0, 28);
+    display.print("Alarm: ");
+    display.println(alarmEnabled ? "ON" : "OFF");
+
+    display.setCursor(0, 40);
+    display.print("Time: ");
+    display.print(twoDigits(alarmHour));
+    display.print(":");
+    display.print(twoDigits(alarmMinute));
+
+    display.setCursor(0, 54);
+    display.print("UP/DN edit MENU next");
+  }
+
+  display.display();
+}
+
+void showBuddyRequestScreen() {
+  if (millis() - lastScreenRefresh < 120) return;
+  lastScreenRefresh = millis();
+
+  display.clearDisplay();
+  drawTitle("BUDDY NEARBY");
+  display.setTextSize(1);
+  display.setCursor(10, 20);
+  display.println("Allow connection?");
+  display.setCursor(10, 32);
+  display.println("UP=YES DOWN=NO");
+  display.setCursor(10, 44);
+  display.println("MENU=CONFIRM");
+
+  if (buddyChoiceYes) {
+    display.fillRect(12, 54, 34, 10, WHITE);
+    display.setTextColor(BLACK);
+    display.setCursor(19, 55);
+    display.print("YES");
+    display.setTextColor(WHITE);
+    display.drawRect(80, 54, 28, 10, WHITE);
+    display.setCursor(88, 55);
+    display.print("NO");
+  } else {
+    display.drawRect(12, 54, 34, 10, WHITE);
+    display.setCursor(19, 55);
+    display.print("YES");
+    display.fillRect(80, 54, 28, 10, WHITE);
+    display.setTextColor(BLACK);
+    display.setCursor(88, 55);
+    display.print("NO");
+    display.setTextColor(WHITE);
+  }
+
+  display.display();
+}
+
+void showBuddyStatusScreen() {
+  if (millis() - lastScreenRefresh < 150) return;
+  lastScreenRefresh = millis();
+
+  display.clearDisplay();
+  drawTitle("BUDDY STATUS");
+  showCentered(buddyStatusText, 28, 1);
+  display.display();
+}
+
+// ---------------- MENU ----------------
+void enterMenu() {
+  if (rtcOK) {
+    DateTime now = rtc.now();
+    setYear = now.year();
+    setMonth = now.month();
+    setDay = now.day();
+    setHour = now.hour();
+    setMinute = now.minute();
+    setSecond = now.second();
+  }
+
+  settingsField = 0;
+  inMenu = true;
+  currentScreen = SCREEN_MENU;
+  screenStartTime = millis();
+  safeBeep(2200, 50);
+}
+
+void saveSettingsToRTC() {
+  clampSettingsDate();
+
+  if (rtcOK) {
+    rtc.adjust(DateTime(setYear, setMonth, setDay, setHour, setMinute, setSecond));
+  }
+
+  safeBeep(2600, 70);
+  delay(40);
+  safeBeep(3100, 70);
+
+  inMenu = false;
+  startDefaultEyesMode();
+}
+
+void nextMenuFieldOrSave() {
+  if (!inMenu) {
+    enterMenu();
+    return;
+  }
+
+  settingsField++;
+  if (settingsField >= totalSettingsFields) {
+    settingsField = 0;
+    saveSettingsToRTC();
+  } else {
+    safeBeep(1800, 35);
+  }
+}
+
+void incrementField() {
+  if (!inMenu) return;
+
+  if (settingsField == 0) setYear++;
+  else if (settingsField == 1) setMonth++;
+  else if (settingsField == 2) setDay++;
+  else if (settingsField == 3) setHour++;
+  else if (settingsField == 4) setMinute++;
+  else if (settingsField == 5) setSecond++;
+  else if (settingsField == 6) alarmEnabled = !alarmEnabled;
+  else if (settingsField == 7) alarmHour++;
+  else if (settingsField == 8) alarmMinute++;
+
+  if (setMonth > 12) setMonth = 1;
+  if (setDay > 31) setDay = 1;
+  if (setHour > 23) setHour = 0;
+  if (setMinute > 59) setMinute = 0;
+  if (setSecond > 59) setSecond = 0;
+  if (alarmHour > 23) alarmHour = 0;
+  if (alarmMinute > 59) alarmMinute = 0;
+
+  clampSettingsDate();
+  safeBeep(1700, 30);
+}
+
+void decrementField() {
+  if (!inMenu) return;
+
+  if (settingsField == 0) setYear--;
+  else if (settingsField == 1) setMonth--;
+  else if (settingsField == 2) setDay--;
+  else if (settingsField == 3) setHour--;
+  else if (settingsField == 4) setMinute--;
+  else if (settingsField == 5) setSecond--;
+  else if (settingsField == 6) alarmEnabled = !alarmEnabled;
+  else if (settingsField == 7) alarmHour--;
+  else if (settingsField == 8) alarmMinute--;
+
+  if (setYear < 2000) setYear = 2099;
+  if (setMonth < 1) setMonth = 12;
+  if (setDay < 1) setDay = 31;
+  if (setHour < 0) setHour = 23;
+  if (setMinute < 0) setMinute = 59;
+  if (setSecond < 0) setSecond = 59;
+  if (alarmHour < 0) alarmHour = 23;
+  if (alarmMinute < 0) alarmMinute = 59;
+
+  clampSettingsDate();
+  safeBeep(1500, 30);
+}
+
+// ---------------- ESPNOW ----------------
+void sendBuddyMessage(uint8_t type, const uint8_t* targetMac) {
+  if (!espNowReady) return;
+
+  BuddyMessage msg;
+  msg.type = type;
+  WiFi.macAddress(msg.senderMac);
+  memset(msg.name, 0, sizeof(msg.name));
+  strncpy(msg.name, BUDDY_NAME.c_str(), sizeof(msg.name) - 1);
+
+  uint8_t target[6];
+  if (targetMac == nullptr) memcpy(target, broadcastAddress, 6);
+  else memcpy(target, targetMac, 6);
+
+  esp_now_send(target, (uint8_t*)&msg, sizeof(msg));
+}
+
+void onEspNowSent(uint8_t* mac_addr, uint8_t sendStatus) {
+}
+
+void onEspNowRecv(uint8_t* mac, uint8_t* incomingData, uint8_t len) {
+  if (len != sizeof(BuddyMessage)) return;
+
+  BuddyMessage msg;
+  memcpy(&msg, incomingData, sizeof(msg));
+
+  if (msg.type == MSG_REQUEST) {
+    memcpy(lastRequesterMac, msg.senderMac, 6);
+    pendingBuddyRequest = true;
+    buddyChoiceYes = true;
+    currentScreen = SCREEN_BUDDY_REQUEST;
+    safeBeep(2400, 60);
+  }
+  else if (msg.type == MSG_ACCEPT) {
+    outgoingBuddyPending = false;
+    buddyStatusText = "CONNECTED";
+    currentScreen = SCREEN_BUDDY_STATUS;
+    buddyStatusStart = millis();
+    safeBeep(2800, 70);
+  }
+  else if (msg.type == MSG_REJECT) {
+    outgoingBuddyPending = false;
+    buddyStatusText = "REJECTED";
+    currentScreen = SCREEN_BUDDY_STATUS;
+    buddyStatusStart = millis();
+    safeBeep(1300, 90);
+  }
+}
+
+void initEspNow() {
+  if (esp_now_init() == 0) {
+    esp_now_set_self_role(ESP_NOW_ROLE_COMBO);
+    esp_now_register_send_cb(onEspNowSent);
+    esp_now_register_recv_cb(onEspNowRecv);
+    esp_now_add_peer(broadcastAddress, ESP_NOW_ROLE_COMBO, 1, NULL, 0);
+    espNowReady = true;
+  }
+}
+
+void triggerNearbyBuddyRequest() {
+  if (!espNowReady) return;
+  outgoingBuddyPending = true;
+  buddyStatusText = "SEARCHING...";
+  currentScreen = SCREEN_BUDDY_STATUS;
+  buddyStatusStart = millis();
+  sendBuddyMessage(MSG_REQUEST, nullptr);
+  safeBeep(2100, 50);
+}
+
+// ---------------- WEB UI ----------------
+String htmlHeader(const String& title) {
+  String s;
+  s += "<!DOCTYPE html><html><head><meta charset='utf-8'>";
+  s += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
+  s += "<meta http-equiv='refresh' content='8'>";
+  s += "<title>" + title + "</title>";
+  s += "<style>";
+  s += "*{box-sizing:border-box}";
+  s += "body{margin:0;font-family:Arial,Helvetica,sans-serif;background:radial-gradient(circle at top,#21345e 0%,#0b1220 38%,#070b14 100%);color:#eef4ff}";
+  s += ".wrap{max-width:1100px;margin:auto;padding:18px}";
+  s += ".glass{background:rgba(255,255,255,0.08);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,0.14);box-shadow:0 10px 40px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.10)}";
+  s += ".hero{padding:22px;border-radius:24px;position:relative;overflow:hidden}";
+  s += ".hero:before{content:'';position:absolute;inset:-20% auto auto -10%;width:240px;height:240px;background:radial-gradient(circle,rgba(110,168,255,.34),transparent 70%)}";
+  s += ".hero:after{content:'';position:absolute;right:-40px;top:-40px;width:220px;height:220px;background:radial-gradient(circle,rgba(79,209,197,.25),transparent 68%)}";
+  s += ".title{position:relative;font-size:30px;font-weight:700;margin:0 0 6px}";
+  s += ".sub{position:relative;color:#c9d6f2;font-size:14px}";
+  s += ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-top:16px}";
+  s += ".card{padding:16px;border-radius:22px}";
+  s += ".label{font-size:12px;color:#a8b7d6;text-transform:uppercase;letter-spacing:.08em}";
+  s += ".value{font-size:22px;font-weight:700;margin-top:8px;color:#fff;text-shadow:0 2px 12px rgba(255,255,255,.06)}";
+  s += ".section{margin-top:16px}";
+  s += ".btn{display:inline-block;padding:11px 15px;margin:6px 6px 0 0;border-radius:14px;text-decoration:none;color:#fff;font-weight:700;border:1px solid rgba(255,255,255,.12);background:linear-gradient(180deg,rgba(255,255,255,.16),rgba(255,255,255,.06));box-shadow:inset 0 1px 0 rgba(255,255,255,.18),0 8px 18px rgba(0,0,0,.18)}";
+  s += ".btn:hover{filter:brightness(1.08)}";
+  s += ".btn.good{background:linear-gradient(180deg,#61df95,#2e9d5c);color:#062211}";
+  s += ".btn.warn{background:linear-gradient(180deg,#ffd27a,#dca13b);color:#3e2900}";
+  s += ".btn.bad{background:linear-gradient(180deg,#ff9fa4,#e06372);color:#3b0b16}";
+  s += ".btn.blue{background:linear-gradient(180deg,#86b6ff,#477ce3)}";
+  s += ".btn.teal{background:linear-gradient(180deg,#7ae7dc,#2db8aa);color:#062725}";
+  s += ".row{display:flex;flex-wrap:wrap;gap:10px}";
+  s += ".formgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-top:10px}";
+  s += "input,select{width:100%;padding:12px;border-radius:14px;border:1px solid rgba(255,255,255,.15);background:rgba(11,18,32,.55);color:#eef4ff;outline:none;box-shadow:inset 0 1px 0 rgba(255,255,255,.05)}";
+  s += ".footer{color:#aab9d8;font-size:12px;margin-top:14px}";
+  s += ".mono{font-family:monospace}";
+  s += ".big{font-size:26px;font-weight:700}";
+  s += ".tiny{font-size:12px;color:#9db0d7}";
+  s += "</style></head><body><div class='wrap'>";
+  return s;
+}
+
+String htmlFooter() {
+  return "</div></body></html>";
+}
+
+String makeHomePage() {
+  DateTime now = rtcOK ? rtc.now() : DateTime(2026,1,1,0,0,0);
+
+  String html = htmlHeader("Buddy Control");
+  html += "<div class='hero glass'>";
+  html += "<div class='title'>Buddy Control Panel</div>";
+  html += "<div class='sub'>Glossy web dashboard with mood, alarm, buddy and RTC controls</div>";
+  html += "</div>";
+
+  html += "<div class='grid'>";
+  html += "<div class='card glass'><div class='label'>Buddy</div><div class='value'>" + BUDDY_NAME + "</div></div>";
+  html += "<div class='card glass'><div class='label'>Current screen</div><div class='value'>" + screenToString(currentScreen) + "</div></div>";
+  html += "<div class='card glass'><div class='label'>Mood</div><div class='value'>" + moodToString() + "</div></div>";
+  html += "<div class='card glass'><div class='label'>Alarm</div><div class='value'>" + alarmToString() + "</div></div>";
+  html += "</div>";
+
+  html += "<div class='grid'>";
+  html += "<div class='card glass'><div class='label'>Time</div><div class='value'>" + twoDigits(now.hour()) + ":" + twoDigits(now.minute()) + ":" + twoDigits(now.second()) + "</div></div>";
+  html += "<div class='card glass'><div class='label'>Date</div><div class='value'>" + twoDigits(now.day()) + "/" + twoDigits(now.month()) + "/" + String(now.year()) + "</div></div>";
+  html += "<div class='card glass'><div class='label'>Day</div><div class='value'>" + String(dayNames[now.dayOfTheWeek()]) + "</div></div>";
+
+  String tempVal = bmpOK ? (String(cachedTemp, 1) + " C") : "BMP FAIL";
+  String presVal = bmpOK ? (String(cachedPressure, 0) + " hPa") : "BMP FAIL";
+  html += "<div class='card glass'><div class='label'>Temperature</div><div class='value'>" + tempVal + "</div></div>";
+  html += "<div class='card glass'><div class='label'>Pressure</div><div class='value'>" + presVal + "</div></div>";
+  html += "<div class='card glass'><div class='label'>RTC</div><div class='value'>" + String(rtcOK ? "OK" : "FAIL") + "</div></div>";
+  html += "</div>";
+
+  html += "<div class='section card glass'>";
+  html += "<div class='label'>Quick actions</div>";
+  html += "<div class='row'>";
+  html += "<a class='btn blue' href='/setmood?m=default'>Default</a>";
+  html += "<a class='btn good' href='/setmood?m=happy'>Happy</a>";
+  html += "<a class='btn warn' href='/setmood?m=tired'>Tired</a>";
+  html += "<a class='btn bad' href='/setmood?m=angry'>Angry</a>";
+  html += "<a class='btn' href='/autocycle?set=on'>Auto ON</a>";
+  html += "<a class='btn' href='/autocycle?set=off'>Auto OFF</a>";
+  html += "<a class='btn' href='/screen?go=time'>Time</a>";
+  html += "<a class='btn' href='/screen?go=date'>Date</a>";
+  html += "<a class='btn' href='/screen?go=day'>Day</a>";
+  html += "<a class='btn' href='/screen?go=sky'>Sky</a>";
+  html += "<a class='btn' href='/screen?go=temp'>Temp</a>";
+  html += "<a class='btn' href='/screen?go=pressure'>Pressure</a>";
+  html += "<a class='btn' href='/screen?go=car'>Car</a>";
+  html += "<a class='btn' href='/screen?go=eyes'>Eyes</a>";
+  html += "<a class='btn teal' href='/screen?go=stats'>Slideshow</a>";
+  html += "</div>";
+  html += "</div>";
+
+  html += "<div class='section card glass'>";
+  html += "<div class='label'>RTC manual set</div>";
+  html += "<form action='/settime' method='GET'>";
+  html += "<div class='formgrid'>";
+  html += "<div><div class='tiny'>Year</div><input name='year' type='number' value='" + String(now.year()) + "'></div>";
+  html += "<div><div class='tiny'>Month</div><input name='month' type='number' value='" + String(now.month()) + "'></div>";
+  html += "<div><div class='tiny'>Day</div><input name='day' type='number' value='" + String(now.day()) + "'></div>";
+  html += "<div><div class='tiny'>Hour</div><input name='hour' type='number' value='" + String(now.hour()) + "'></div>";
+  html += "<div><div class='tiny'>Minute</div><input name='minute' type='number' value='" + String(now.minute()) + "'></div>";
+  html += "<div><div class='tiny'>Second</div><input name='second' type='number' value='" + String(now.second()) + "'></div>";
+  html += "</div>";
+  html += "<button class='btn blue' type='submit'>Save RTC Time</button>";
+  html += "</form>";
+  html += "</div>";
+
+  html += "<div class='section card glass'>";
+  html += "<div class='label'>RTC time sync</div>";
+  html += "<div class='tiny'>Use your phone/browser current time to sync Buddy</div>";
+  html += "<div class='row'>";
+  html += "<a class='btn teal' href='#' onclick='syncNow();return false;'>Sync Time From Phone</a>";
+  html += "</div>";
+  html += "</div>";
+
+  html += "<div class='section card glass'>";
+  html += "<div class='label'>Alarm settings</div>";
+  html += "<form action='/setalarm' method='GET'>";
+  html += "<div class='formgrid'>";
+  html += "<div><div class='tiny'>Enabled</div><select name='enabled'>";
+  html += "<option value='1'";
+  if (alarmEnabled) html += " selected";
+  html += ">ON</option>";
+  html += "<option value='0'";
+  if (!alarmEnabled) html += " selected";
+  html += ">OFF</option>";
+  html += "</select></div>";
+  html += "<div><div class='tiny'>Alarm Hour</div><input name='ahour' type='number' min='0' max='23' value='" + String(alarmHour) + "'></div>";
+  html += "<div><div class='tiny'>Alarm Minute</div><input name='aminute' type='number' min='0' max='59' value='" + String(alarmMinute) + "'></div>";
+  html += "</div>";
+  html += "<button class='btn warn' type='submit'>Save Alarm</button>";
+  html += "<a class='btn bad' href='/alarmtest'>Test Alarm</a>";
+  html += "</form>";
+  html += "</div>";
+
+  html += "<div class='section card glass'>";
+  html += "<div class='label'>Buddy network</div>";
+  html += "<div class='row'>";
+  html += "<a class='btn' href='/buddyrequest'>Search Nearby Buddy</a>";
+  html += "<a class='btn' href='/stats'>Plain Stats</a>";
+  html += "</div>";
+  html += "<div class='footer'>AP Name: <span class='mono'>" + String(AP_NAME) + "</span> &nbsp; IP: <span class='mono'>" + WiFi.softAPIP().toString() + "</span> &nbsp; MAC: <span class='mono'>" + WiFi.macAddress() + "</span></div>";
+  html += "</div>";
+
+  html += "<script>";
+  html += "function syncNow(){";
+  html += "const d=new Date();";
+  html += "const u='/syncfromweb?year='+d.getFullYear()+'&month='+(d.getMonth()+1)+'&day='+d.getDate()+'&hour='+d.getHours()+'&minute='+d.getMinutes()+'&second='+d.getSeconds();";
+  html += "window.location.href=u;";
+  html += "}";
+  html += "</script>";
+
+  html += htmlFooter();
+  return html;
+}
+
+void redirectHome() {
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  server.sendHeader("Pragma", "no-cache");
+  server.sendHeader("Location", "/", true);
+  server.send(302, "text/plain", "OK");
+}
+
+void handleRoot() {
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  server.send(200, "text/html", makeHomePage());
+}
+
+void handleStats() {
+  DateTime now = rtcOK ? rtc.now() : DateTime(2026,1,1,0,0,0);
+
+  String out;
+  out += "Buddy Stats\n";
+  out += "Name: " + BUDDY_NAME + "\n";
+  out += "Screen: " + screenToString(currentScreen) + "\n";
+  out += "Mood: " + moodToString() + "\n";
+  out += "Alarm: " + alarmToString() + "\n";
+  out += "AutoCycle: " + String(autoCycleEnabled ? "ON" : "OFF") + "\n";
+  out += "RTC: " + String(rtcOK ? "OK" : "FAIL") + "\n";
+  out += "BMP280: " + String(bmpOK ? "OK" : "FAIL") + "\n";
+  out += "Date: " + twoDigits(now.day()) + "/" + twoDigits(now.month()) + "/" + String(now.year()) + "\n";
+  out += "Time: " + twoDigits(now.hour()) + ":" + twoDigits(now.minute()) + ":" + twoDigits(now.second()) + "\n";
+  out += "DayOfYear: " + String(getDayOfYear(now)) + "\n";
+  out += "Temp: " + String(cachedTemp, 1) + " C\n";
+  out += "Pressure: " + String(cachedPressure, 0) + " hPa\n";
+  out += "AP IP: " + WiFi.softAPIP().toString() + "\n";
+  out += "MAC: " + WiFi.macAddress() + "\n";
+
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  server.send(200, "text/plain", out);
+}
+
+void handleSetMood() {
+  if (!server.hasArg("m")) {
+    server.send(400, "text/plain", "Missing mood");
+    return;
+  }
+
+  String m = server.arg("m");
+  m.toLowerCase();
+
+  if (m == "default") {
+    emotionIndex = 0;
+    applyMoodByIndex(emotionIndex);
+    autoCycleEnabled = true;
+    currentScreen = SCREEN_EYES;
+    eyesStartTime = millis();
+    screenStartTime = millis();
+  } else if (m == "happy") {
+    emotionIndex = 1;
+    applyMoodByIndex(emotionIndex);
+    autoCycleEnabled = false;
+    currentScreen = SCREEN_EYES;
+  } else if (m == "tired") {
+    emotionIndex = 2;
+    applyMoodByIndex(emotionIndex);
+    autoCycleEnabled = false;
+    currentScreen = SCREEN_EYES;
+  } else if (m == "angry") {
+    emotionIndex = 3;
+    applyMoodByIndex(emotionIndex);
+    autoCycleEnabled = false;
+    currentScreen = SCREEN_EYES;
+  } else {
+    server.send(400, "text/plain", "Invalid mood");
+    return;
+  }
+
+  redirectHome();
+}
+
+void handleSetTime() {
+  if (!(server.hasArg("year") && server.hasArg("month") && server.hasArg("day") &&
+        server.hasArg("hour") && server.hasArg("minute") && server.hasArg("second"))) {
+    server.send(400, "text/plain", "Missing time fields");
+    return;
+  }
+
+  setYear = server.arg("year").toInt();
+  setMonth = server.arg("month").toInt();
+  setDay = server.arg("day").toInt();
+  setHour = server.arg("hour").toInt();
+  setMinute = server.arg("minute").toInt();
+  setSecond = server.arg("second").toInt();
+  clampSettingsDate();
+
+  if (rtcOK) {
+    rtc.adjust(DateTime(setYear, setMonth, setDay, setHour, setMinute, setSecond));
+  }
+
+  redirectHome();
+}
+
+void handleSyncFromWeb() {
+  handleSetTime();
+}
+
+void handleSetAlarm() {
+  if (!(server.hasArg("enabled") && server.hasArg("ahour") && server.hasArg("aminute"))) {
+    server.send(400, "text/plain", "Missing alarm fields");
+    return;
+  }
+
+  alarmEnabled = server.arg("enabled").toInt() == 1;
+  alarmHour = server.arg("ahour").toInt();
+  alarmMinute = server.arg("aminute").toInt();
+  clampSettingsDate();
+
+  redirectHome();
+}
+
+void handleAlarmTest() {
+  triggerAlarmNow();
+  redirectHome();
+}
+
+void handleAutoCycle() {
+  if (!server.hasArg("set")) {
+    server.send(400, "text/plain", "Missing set param");
+    return;
+  }
+
+  String v = server.arg("set");
+  v.toLowerCase();
+
+  if (v == "on") {
+    autoCycleEnabled = true;
+    if (emotionIndex == 0 && currentScreen == SCREEN_EYES) eyesStartTime = millis();
+  } else if (v == "off") {
+    autoCycleEnabled = false;
+  }
+
+  redirectHome();
+}
+
+void handleScreenControl() {
+  if (!server.hasArg("go")) {
+    redirectHome();
+    return;
+  }
+
+  String g = server.arg("go");
+  g.toLowerCase();
+
+  autoCycleEnabled = false;
+
+  if (g == "time") currentScreen = SCREEN_TIME;
+  else if (g == "date") currentScreen = SCREEN_DATE;
+  else if (g == "day") currentScreen = SCREEN_DAY;
+  else if (g == "sky") currentScreen = SCREEN_SKY;
+  else if (g == "temp") currentScreen = SCREEN_TEMP;
+  else if (g == "pressure") currentScreen = SCREEN_PRESSURE;
+  else if (g == "car") currentScreen = SCREEN_CAR;
+  else if (g == "eyes") currentScreen = SCREEN_EYES;
+  else if (g == "stats") {
+    emotionIndex = 0;
+    applyMoodByIndex(0);
+    autoCycleEnabled = true;
+    currentScreen = SCREEN_EYES;
+    eyesStartTime = millis() - DEFAULT_EYES_MS + 1000;
+  }
+
+  screenStartTime = millis();
+  redirectHome();
+}
+
+void handleBuddyRequestWeb() {
+  triggerNearbyBuddyRequest();
+  redirectHome();
+}
+
+void handleNotFound() {
+  String msg = "Not found\n\nURI: ";
+  msg += server.uri();
+  server.send(404, "text/plain", msg);
+}
+
+void setupWebServer() {
+  server.on("/", handleRoot);
+  server.on("/stats", handleStats);
+  server.on("/setmood", handleSetMood);
+  server.on("/settime", handleSetTime);
+  server.on("/syncfromweb", handleSyncFromWeb);
+  server.on("/setalarm", handleSetAlarm);
+  server.on("/alarmtest", handleAlarmTest);
+  server.on("/autocycle", handleAutoCycle);
+  server.on("/screen", handleScreenControl);
+  server.on("/buddyrequest", handleBuddyRequestWeb);
+  server.onNotFound(handleNotFound);
+  server.begin();
+}
+
+// ---------------- INPUTS ----------------
+void handleTouch() {
+  bool currentTouch = digitalRead(TOUCH_PIN);
+
+  if (currentScreen == SCREEN_ALARM_RING) {
+    if (currentTouch == HIGH && lastTouchState == LOW && millis() - lastTouchTime > 250) {
+      lastTouchTime = millis();
+      stopAlarmRing();
+    }
+    lastTouchState = currentTouch;
+    return;
+  }
+
+  if (currentTouch == HIGH && lastTouchState == LOW && millis() - lastTouchTime > 300) {
+    lastTouchTime = millis();
+
+    if (!inMenu && !pendingBuddyRequest) {
+      if (currentScreen != SCREEN_EYES) {
+        startDefaultEyesMode();
+      } else {
+        emotionIndex = (emotionIndex + 1) % totalEmotions;
+        applyMoodByIndex(emotionIndex);
+        safeBeep(2000, 35);
+
+        if (emotionIndex == 0) {
+          autoCycleEnabled = true;
+          eyesStartTime = millis();
+        } else {
+          autoCycleEnabled = false;
+        }
+      }
+    }
+  }
+
+  lastTouchState = currentTouch;
+}
+
+void handleBuddyPopupInput() {
+  if (!pendingBuddyRequest) return;
+  if (millis() - lastButtonTime < 220) return;
+
+  if (pressed(BTN_UP)) {
+    lastButtonTime = millis();
+    buddyChoiceYes = true;
+    safeBeep(1800, 25);
+  } else if (pressed(BTN_DOWN)) {
+    lastButtonTime = millis();
+    buddyChoiceYes = false;
+    safeBeep(1600, 25);
+  } else if (pressed(BTN_MENU)) {
+    lastButtonTime = millis();
+
+    if (buddyChoiceYes) {
+      sendBuddyMessage(MSG_ACCEPT, lastRequesterMac);
+      buddyStatusText = "CONNECTED";
+      safeBeep(2600, 60);
+    } else {
+      sendBuddyMessage(MSG_REJECT, lastRequesterMac);
+      buddyStatusText = "DECLINED";
+      safeBeep(1200, 70);
+    }
+
+    pendingBuddyRequest = false;
+    currentScreen = SCREEN_BUDDY_STATUS;
+    buddyStatusStart = millis();
+  }
+}
+
+void handleButtons() {
+  if (pendingBuddyRequest) {
+    handleBuddyPopupInput();
+    return;
+  }
+
+  if (millis() - lastButtonTime < 220) return;
+
+  if (currentScreen == SCREEN_ALARM_RING) {
+    if (pressed(BTN_MENU) || pressed(BTN_UP) || pressed(BTN_DOWN) || pressed(BTN_BUDDY)) {
+      lastButtonTime = millis();
+      stopAlarmRing();
+    }
+    return;
+  }
+
+  if (pressed(BTN_BUDDY)) {
+    lastButtonTime = millis();
+    if (!inMenu) triggerNearbyBuddyRequest();
+    return;
+  }
+
+  if (pressed(BTN_MENU)) {
+    lastButtonTime = millis();
+    nextMenuFieldOrSave();
+    return;
+  }
+
+  if (pressed(BTN_UP)) {
+    lastButtonTime = millis();
+
+    if (inMenu) {
+      incrementField();
+    } else {
+      goForwardScreen();
+      safeBeep(1800, 30);
+    }
+    return;
+  }
+
+  if (pressed(BTN_DOWN)) {
+    lastButtonTime = millis();
+
+    if (inMenu) {
+      decrementField();
+    } else {
+      goBackwardScreen();
+      safeBeep(1600, 30);
+    }
+    return;
+  }
+}
+
+// ---------------- AUTO FLOW ----------------
+void handleEyesAutoCycle() {
+  if (!autoCycleEnabled) return;
+  if (inMenu || pendingBuddyRequest) return;
+
+  if (currentScreen == SCREEN_EYES && emotionIndex == 0) {
+    if (millis() - eyesStartTime >= DEFAULT_EYES_MS) {
+      goToInfoScreens();
+    }
+  }
+}
+
+void handleInfoSlideshow() {
+  if (inMenu || pendingBuddyRequest) return;
+  
+  // Added SCREEN_GREETING to the conditional check below:
+  if (currentScreen == SCREEN_GREETING || currentScreen == SCREEN_TIME || currentScreen == SCREEN_DATE || currentScreen == SCREEN_DAY || currentScreen == SCREEN_SKY || currentScreen == SCREEN_TEMP || currentScreen == SCREEN_PRESSURE) {
+    if (millis() - screenStartTime >= INFO_SCREEN_MS) {
+      gotoNextInfoScreen();
+    }
+  }
+}
+
+void handleBuddyStatusTimeout() {
+  if (currentScreen == SCREEN_BUDDY_STATUS) {
+    if (millis() - buddyStatusStart >= 2500) {
+      startDefaultEyesMode();
+    }
+  }
+}
+
+// ---------------- WIFI ----------------
+void startSoftAP() {
+  WiFi.mode(WIFI_AP_STA);
+
+  IPAddress local_ip(192, 168, 4, 1);
+  IPAddress gateway(192, 168, 4, 1);
+  IPAddress subnet(255, 255, 255, 0);
+  WiFi.softAPConfig(local_ip, gateway, subnet);
+
+  if (strlen(AP_PASS) >= 8) {
+    WiFi.softAP(AP_NAME, AP_PASS, 1, false, 3);
+  } else {
+    WiFi.softAP(AP_NAME, "", 1, false, 3);
+  }
+
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+}
+
+void setupWiFiIfNeeded() {
+  if (!wifiActive && (millis() - bootTime > WIFI_DELAY_MS)) {
+    startSoftAP();
+    setupWebServer();
+    wifiActive = true;
+    safeBeep(2500, 100);
+  }
+
+  if (wifiActive && millis() - lastWebHandle >= 5) {
+    lastWebHandle = millis();
+    server.handleClient();
+  }
+}
+
+// ---------------- INIT ----------------
+void initDisplay() {
+  Wire.begin(SDA_PIN, SCL_PIN);
+  delay(50);
+
+  oledOK = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+  if (oledOK) {
+    display.clearDisplay();
+    display.display();
+    showBootScreen(BUDDY_NAME, "Buddy waking up...");
+  }
+}
+
+void initSensors() {
+  bmpOK = bmp.begin(0x76);
+  rtcOK = rtc.begin();
+
+  if (bmpOK) {
+    cachedTemp = bmp.readTemperature();
+    cachedPressure = bmp.readPressure() / 100.0;
+  }
+}
+
+void initEyes() {
+  if (!oledOK) return;
+
+  roboEyes.begin(128, 64, 100);
+  roboEyes.setAutoblinker(ON, 3, 2);
+  roboEyes.setIdleMode(ON, 2, 2);
+  roboEyes.setMood(DEFAULT);
+
+  roboEyes.setCuriosity(ON);         // Enables the cute "one eye gets bigger" sideways expression
+  roboEyes.setMood(DEFAULT);         // Sets the default baseline emotion style
+  emotionIndex = 0;
+}
+
+void setup() {
+  bootTime = millis();
+
+  pinMode(TOUCH_PIN, INPUT);
+  pinMode(SPEAKER_PIN, OUTPUT);
+  pinMode(BTN_MENU, INPUT_PULLUP);
+  pinMode(BTN_UP, INPUT_PULLUP);
+  pinMode(BTN_DOWN, INPUT_PULLUP);
+  pinMode(BTN_BUDDY, INPUT_PULLUP);
+
+  Serial.begin(115200);
+  delay(120);
+
+  initDisplay();
+  safeBeep(1500, 90);
+  initSensors();
+  initEyes();
+  initEspNow();
+
+  startDefaultEyesMode();
+
+  delay(1200);
+}
+
+void loop() {
+  if (!oledOK) {
+    delay(50);
+    return;
+  }
+
+  readSensorsIfNeeded();
+  setupWiFiIfNeeded();
+  handleTouch();
+  handleButtons();
+  handleAlarmTriggerCheck();
+  handleAlarmRing();
+  handleEyesAutoCycle();
+  handleInfoSlideshow();
+  handleBuddyStatusTimeout();
+
+  switch (currentScreen) {
+    case SCREEN_EYES:
+      roboEyes.update();
+      break;
+
+    case SCREEN_GREETING:  // <--- ADD THIS CASE HERE
+      showGreetingScreen();
+      break;
+    case SCREEN_TIME:
+      showTimeScreen();
+      break;
+
+    case SCREEN_DATE:
+      showDateScreen();
+      break;
+
+    case SCREEN_DAY:
+      showDayScreen();
+      break;
+
+    case SCREEN_SKY:
+      showSkyScreen();
+      break;
+
+    case SCREEN_TEMP:
+      showTempScreen();
+      break;
+
+    case SCREEN_PRESSURE:
+      showPressureScreen();
+      break;
+
+    case SCREEN_CAR:
+      runCarAnimationStep();
+      break;
+
+    case SCREEN_MENU:
+      showMenuScreen();
+      break;
+
+    case SCREEN_BUDDY_REQUEST:
+      showBuddyRequestScreen();
+      break;
+
+    case SCREEN_BUDDY_STATUS:
+      showBuddyStatusScreen();
+      break;
+
+    case SCREEN_ALARM_RING:
+      showAlarmRingScreen();
+      break;
+  }
+
+  delay(4);
+}
